@@ -144,6 +144,100 @@ class _NoNetwork extends HttpOverrides {
 /// Flutter project, which reports it so files of one binding share workers.
 String? Function()? bindingType;
 
+/// The route of the Flutter engine this isolate runs in, set by the entry of
+/// a Flutter project. `/` in the worker's own engine, see [_enginePerFile]
+/// for the others.
+String engineRoute = '/';
+
+/// dart:ui's IsolateNameServer, which this file can't import, set by the
+/// entry of a Flutter project. A spawned engine finds the port of its worker
+/// through it.
+void Function(String name, SendPort port)? registerPort;
+SendPort? Function(String name)? lookupPort;
+
+/// Experiment, `--engine-per-file`: the worker runs each file's tests in a
+/// lightweight Flutter engine of its own, which flutter_tester's `Spawn`
+/// starts inside the worker process, like `flutter test
+/// --experimental-faster-testing` does. Its isolate joins the worker's
+/// isolate group, so it shares the compiled code and a hot reload, and
+/// starts with the statics and the binding of a fresh process.
+final bool _enginePerFile = Platform.environment['HOTTEST_ENGINE_PER_FILE'] == 'true';
+
+/// The route of the engine that runs the tests of a file, followed by the
+/// file.
+const _fileEnginePrefix = 'hottest-file:';
+
+/// flutter_tester's `Spawn(entrypoint, route)`, which starts an engine that
+/// runs [entrypoint] with [route] as its default route name.
+final void Function(Pointer<Uint8> entrypoint, Pointer<Uint8> route) _spawnEngine = DynamicLibrary.process()
+    .lookupFunction<Void Function(Pointer<Uint8>, Pointer<Uint8>), void Function(Pointer<Uint8>, Pointer<Uint8>)>(
+      'Spawn',
+    );
+
+/// [text] as a C string, never freed: the engine may keep it.
+Pointer<Uint8> _cString(String text) {
+  final bytes = utf8.encode(text);
+  final pointer = _malloc(bytes.length + 1).cast<Uint8>();
+  pointer.asTypedList(bytes.length + 1)
+    ..setAll(0, bytes)
+    ..[bytes.length] = 0;
+  return pointer;
+}
+
+final Pointer<Void> Function(int size) _malloc = DynamicLibrary.process()
+    .lookupFunction<Pointer<Void> Function(IntPtr), Pointer<Void> Function(int)>('malloc');
+
+/// The engine of one file in a worker with [_enginePerFile], seen from the
+/// worker.
+class _FileEngine {
+  _FileEngine._(this.file, this._replies, this._iterator, this._commands);
+
+  /// Spawns the engine for [file] and waits until it declared the file.
+  static Future<_FileEngine> spawn(String file) async {
+    final route = '$_fileEnginePrefix$file';
+    final replies = ReceivePort();
+    registerPort!(route, replies.sendPort);
+    _spawnEngine(_cString('main'), _cString(route));
+    final iterator = StreamIterator(replies);
+    if (!await iterator.moveNext()) {
+      throw StateError('the engine of $file ended before it started');
+    }
+    final commands = (iterator.current! as List<Object?>)[1]! as SendPort;
+    final engine = _FileEngine._(file, replies, iterator, commands);
+    await engine._next('READY');
+    return engine;
+  }
+
+  final String file;
+  final ReceivePort _replies;
+  final StreamIterator<Object?> _iterator;
+  final SendPort _commands;
+
+  Future<Map<String, Object?>> _next(String type) async {
+    if (!await _iterator.moveNext()) {
+      throw StateError('the engine of $file ended');
+    }
+    final [got as String, payload as Map<Object?, Object?>] = _iterator.current! as List<Object?>;
+    if (got != type) {
+      throw StateError('the engine of $file sent $got, expected $type');
+    }
+    return payload.cast<String, Object?>();
+  }
+
+  /// Runs the test at [position] of [file] and returns its RESULT.
+  Future<Map<String, Object?>> run(int index, int position) {
+    _commands.send('RUN $index $position $file');
+    return _next('RESULT');
+  }
+
+  /// Runs the file's tearDownAlls and ends the engine.
+  Future<void> close() async {
+    _commands.send('EXIT');
+    await _next('BYE');
+    _replies.close();
+  }
+}
+
 /// `--tags`, which a test's tags must all match, and `--exclude-tags`, of
 /// which none may match, like `flutter test`. A test they leave out is not
 /// run and not reported, not skipped.
@@ -365,6 +459,27 @@ Future<void> _runWorker(
   Future<void> Function() testMain,
   Future<void> Function(Future<void> Function() testMain) testExecutable,
 ) async {
+  // In the engine of one file, see _enginePerFile, which declares only that
+  // file and takes its commands from the worker's isolate instead of stdin.
+  final engineFile = engineRoute.startsWith(_fileEnginePrefix) ? engineRoute.substring(_fileEnginePrefix.length) : null;
+  SendPort? worker;
+  ReceivePort? engineCommands;
+  if (engineFile != null) {
+    _declaring = {engineFile};
+    _locate = false;
+    worker = lookupPort!(engineRoute)!;
+    engineCommands = ReceivePort();
+    worker.send(['PORT', engineCommands.sendPort]);
+  }
+  // The worker's own isolate passes each file's tests on to its engine.
+  final relaying = engineFile == null && _enginePerFile && registerPort != null;
+  _FileEngine? engine;
+  Future<void> closeEngine() async {
+    final current = engine;
+    engine = null;
+    await current?.close();
+  }
+
   final tests = <({Test test, List<Group> groups, String name})>[];
   // The indices in tests of each file's tests, in the order it declares them.
   final testsOfFile = <String, List<int>>{};
@@ -476,6 +591,10 @@ Future<void> _runWorker(
   var reportedBinding = bindingType?.call();
 
   void send(String type, Object payload) {
+    if (worker != null) {
+      worker.send([type, payload]);
+      return;
+    }
     stdout.writeln('$protocolPrefix$type ${jsonEncode(payload)}');
   }
 
@@ -490,9 +609,14 @@ Future<void> _runWorker(
     if (bindingType != null) 'widgetFree': _widgetFree(),
   });
 
-  await for (final line in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
+  final commands = engineCommands?.cast<String>() ?? stdin.transform(utf8.decoder).transform(const LineSplitter());
+  await for (final line in commands) {
     if (line == 'EXIT') {
       break;
+    }
+    if (line == 'REDECLARE' || line.startsWith('DECLARE ')) {
+      // Its declarations are of the code before the reload.
+      await closeEngine();
     }
     if (line == 'REDECLARE') {
       // Any worker can be the first after a replacement.
@@ -518,6 +642,31 @@ Future<void> _runWorker(
       continue;
     }
     if (!line.startsWith('RUN ')) {
+      continue;
+    }
+    if (relaying) {
+      final parts = line.substring(4).split(' ');
+      final index = int.parse(parts[0]);
+      final String file;
+      final int position;
+      if (parts.length > 2) {
+        position = int.parse(parts[1]);
+        file = parts.sublist(2).join(' ');
+      } else {
+        file = _fileOf(tests[index].groups) ?? '';
+        position = testsOfFile[file]!.indexOf(index);
+      }
+      if (engine?.file != file) {
+        await closeEngine();
+        engine = await _FileEngine.spawn(file);
+      }
+      // The engine's binding is its own, the worker's stays as it reported.
+      send(
+        'RESULT',
+        {...await engine!.run(index, position)}
+          ..remove('binding')
+          ..remove('bindingWhileDeclaring'),
+      );
       continue;
     }
     var bindingWhileDeclaring = false;
@@ -612,10 +761,18 @@ Future<void> _runWorker(
     });
   }
 
+  await closeEngine();
   for (final (:test, :groups) in tearDownAlls.reversed) {
     await runLive(test, groups, StringBuffer());
   }
   send('BYE', const {});
+  if (engineCommands != null) {
+    // Only this engine ends, a timer or port a test left open keeps it
+    // from ending by itself.
+    engineCommands.close();
+    Isolate.current.kill();
+    return;
+  }
   exit(0);
 }
 

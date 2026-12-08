@@ -4,6 +4,7 @@
 //   dart benchmark/run.dart --flutter-root=<sdk> [--fixtures=a,b] \
 //     [--scenarios=warm,edit,cold,watch,cached|none] [--runs=5] \
 //     [--concurrency=8|default] [--ci] [--fixtures-file=top_packages.json]
+//     [--official-args=--experimental-faster-testing]
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -68,6 +69,9 @@ Future<void> _main(List<String> arguments) async {
     final count => int.parse(count),
   };
   final runs = int.parse(args['runs'] ?? '5');
+  // Flags only for flutter test or dart test, like
+  // --experimental-faster-testing, comma separated.
+  final officialArgs = args['official-args']?.split(',') ?? const <String>[];
   final fixturesDir = Directory(args['fixtures-dir'] ?? '${_benchmarkDir.path}/.fixtures').absolute.path;
   final fixturesFile = fixturesFileOf(args['fixtures-file']);
   final all = jsonDecode(fixturesFile.readAsStringSync()) as Map<String, dynamic>;
@@ -126,6 +130,7 @@ Future<void> _main(List<String> arguments) async {
     ])).isNotEmpty,
     'fixtures_file': fixturesFile.uri.pathSegments.last,
     'concurrency': _concurrency ?? 'default',
+    if (officialArgs.isNotEmpty) 'official_args': officialArgs,
     // What each runner picks without a flag: test_core takes half the
     // logical CPUs, hottest 3 per 4 of those it may use. Every hottest trial
     // records the workers it ran on.
@@ -169,6 +174,7 @@ Future<void> _main(List<String> arguments) async {
     final officialBase = [
       if (isDart) '$flutterRoot/bin/dart' else '$flutterRoot/bin/flutter',
       'test',
+      ...officialArgs,
       if (_concurrency != null) '--concurrency=$_concurrency',
       '--reporter=expanded',
       ...runnerArgs,

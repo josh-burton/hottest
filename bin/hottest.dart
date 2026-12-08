@@ -180,6 +180,8 @@ Run
                                 Also --concurrency, like flutter test.
   --isolate-files               A fresh worker per file, like flutter test.
   --fresh-worker-per-test       A fresh worker per test.
+  --engine-per-file             Experiment: each file in a lightweight engine
+                                of its own inside a warm worker.
   --allow-network               Let tests reach the network, which they can't
                                 by default. Widget tests keep Flutter's mock.
   --check-static-state          Report static state that tests leave behind.
@@ -396,6 +398,7 @@ const _switches = {
   'watch',
   'isolate-files',
   'fresh-worker-per-test',
+  'engine-per-file',
   'allow-network',
   'check-static-state',
   'force-compile',
@@ -1305,6 +1308,7 @@ class _Options {
     required this.excludes,
     required this.paths,
     required this.freshWorkerPerTest,
+    required this.enginePerFile,
     required this.checkStaticState,
     required this.verbose,
     required this.totalShards,
@@ -1365,6 +1369,7 @@ class _Options {
       forceCompile: args.flag('force-compile'),
       watch: watch,
       freshWorkerPerTest: args.flag('fresh-worker-per-test'),
+      enginePerFile: args.flag('engine-per-file'),
       allowNetwork: args.flag('allow-network'),
       checkStaticState: args.flag('check-static-state'),
       verbose: args.flag('verbose'),
@@ -1429,6 +1434,10 @@ class _Options {
   /// Experiment: a new flutter_tester per test, isolated like a fresh
   /// isolate per test would be.
   final bool freshWorkerPerTest;
+
+  /// Experiment: each file's tests in a lightweight Flutter engine of its
+  /// own, which the worker spawns, see worker.dart.
+  final bool enginePerFile;
 
   final bool checkStaticState;
 
@@ -1694,6 +1703,7 @@ Future<File> _writeEntry(List<String> testFiles, {required _Sdk sdk}) async {
   if (flutter) {
     buffer
       ..writeln("import 'dart:io' show Directory, Platform;")
+      ..writeln("import 'dart:ui' as ui;")
       ..writeln("import 'package:flutter_test/flutter_test.dart';")
       ..write(flutterResetImports);
   }
@@ -1760,6 +1770,13 @@ Future<File> _writeEntry(List<String> testFiles, {required _Sdk sdk}) async {
     // that wants another one fails to install it, see declareFile.
     buffer
       ..writeln('  bindingType = () => flutter_foundation.BindingBase.debugBindingType()?.toString();')
+      // For the engine of each file, see --engine-per-file.
+      ..writeln('  engineRoute = ui.PlatformDispatcher.instance.defaultRouteName;')
+      ..writeln('  registerPort = (name, port) {')
+      ..writeln('    ui.IsolateNameServer.removePortNameMapping(name);')
+      ..writeln('    ui.IsolateNameServer.registerPortWithName(port, name);')
+      ..writeln('  };')
+      ..writeln('  lookupPort = ui.IsolateNameServer.lookupPortByName;')
       ..writeln("  if (Platform.environment['HOTTEST_DEFAULT_BINDING'] == 'true') {")
       ..writeln('    TestWidgetsFlutterBinding.ensureInitialized();')
       ..writeln('  }');
@@ -4423,6 +4440,7 @@ class _Worker {
         if (files != null) 'HOTTEST_FILES': files.join('\n'),
         if (!locate) 'HOTTEST_LOCATE': 'false',
         if (defaultBinding) 'HOTTEST_DEFAULT_BINDING': 'true',
+        if (options.enginePerFile) 'HOTTEST_ENGINE_PER_FILE': 'true',
         if (options.tags.isNotEmpty) 'HOTTEST_TAGS': jsonEncode(options.tags),
         if (options.excludeTags.isNotEmpty) 'HOTTEST_EXCLUDE_TAGS': jsonEncode(options.excludeTags),
       },
