@@ -4,7 +4,7 @@
 //   dart benchmark/run.dart --flutter-root=<sdk> [--fixtures=a,b] \
 //     [--scenarios=warm,edit,cold,watch,cached|none] [--runs=5] \
 //     [--concurrency=8|default] [--ci] [--fixtures-file=top_packages.json]
-//     [--official-args=--experimental-faster-testing]
+//     [--official-args=--experimental-faster-testing] [--official=flutter|very_good]
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -18,9 +18,10 @@ final _hottest = '${_benchmarkDir.parent.path}/bin/hottest';
 /// Longer than the longest suite, lotti under flutter test on a 4 core runner.
 const _timeout = Duration(hours: 2);
 
-// `flutter test -r expanded` ends with `00:05 +445 ~2 -1: Some tests failed.`
+// `flutter test -r expanded` ends with `00:05 +445 ~2 -1: Some tests failed.`,
+// very_good test the same after a terminal escape on the same line.
 final _officialSummary = RegExp(
-  r'^\d+:\d+ \+(\d+)(?: ~(\d+))?(?: -(\d+))?: (?:All tests passed|Some tests failed)',
+  r'(?:^|\x1b\[2K)\d+:\d+ \+(\d+)(?: ~(\d+))?(?: -(\d+))?: (?:All tests passed|Some tests failed)',
   multiLine: true,
 );
 // hottest ends with `✗ 1 failed  ✓ 444 passed  ○ 2 skipped  ⚠ 3 flaky  in 2.1s on 8 workers`
@@ -72,6 +73,9 @@ Future<void> _main(List<String> arguments) async {
   // Flags only for flutter test or dart test, like
   // --experimental-faster-testing, comma separated.
   final officialArgs = args['official-args']?.split(',') ?? const <String>[];
+  // `very_good` runs `very_good test` of Very Good CLI instead of `flutter
+  // test`, which bundles all test files into one, in one isolate.
+  final officialRunner = args['official'] ?? 'flutter';
   final fixturesDir = Directory(args['fixtures-dir'] ?? '${_benchmarkDir.path}/.fixtures').absolute.path;
   final fixturesFile = fixturesFileOf(args['fixtures-file']);
   final all = jsonDecode(fixturesFile.readAsStringSync()) as Map<String, dynamic>;
@@ -131,6 +135,7 @@ Future<void> _main(List<String> arguments) async {
     'fixtures_file': fixturesFile.uri.pathSegments.last,
     'concurrency': _concurrency ?? 'default',
     if (officialArgs.isNotEmpty) 'official_args': officialArgs,
+    'official': officialRunner,
     // What each runner picks without a flag: test_core takes half the
     // logical CPUs, hottest 3 per 4 of those it may use. Every hottest trial
     // records the workers it ran on.
@@ -172,11 +177,17 @@ Future<void> _main(List<String> arguments) async {
     // --exclude-tags=eval-live for tests that need an API key. Both get it.
     final runnerArgs = [...?(fixture['args'] as List?)?.cast<String>()];
     final officialBase = [
-      if (isDart) '$flutterRoot/bin/dart' else '$flutterRoot/bin/flutter',
-      'test',
+      if (officialRunner == 'very_good') ...[
+        'very_good',
+        'test',
+      ] else ...[
+        if (isDart) '$flutterRoot/bin/dart' else '$flutterRoot/bin/flutter',
+        'test',
+      ],
       ...officialArgs,
       if (_concurrency != null) '--concurrency=$_concurrency',
-      '--reporter=expanded',
+      // very_good test has no --reporter, its output reads like this one.
+      if (officialRunner != 'very_good') '--reporter=expanded',
       ...runnerArgs,
     ];
     // `flutter test` lets tests reach the network, like Flutter's golden
@@ -701,7 +712,15 @@ Map<String, List<String>>? _outcomes(String root, String report) {
           continue;
         }
         final normalized = name.replaceAll(RegExp(r'\[Random Seed: -?\d+\] ?|seed:[0-9a-f]+'), '');
-        tests[test['id'] as int] = '${suites[test['suiteID']]}: $normalized';
+        final suite = suites[test['suiteID']];
+        // very_good test runs all files as one suite, each in a group named
+        // after the file.
+        if (suite != null && suite.endsWith('.test_optimizer.dart') && normalized.contains(' ')) {
+          final space = normalized.indexOf(' ');
+          tests[test['id'] as int] = '${normalized.substring(0, space)}: ${normalized.substring(space + 1)}';
+          continue;
+        }
+        tests[test['id'] as int] = '$suite: $normalized';
       case 'testDone' when event['hidden'] != true:
         final key = tests[event['testID']];
         if (key != null) {
