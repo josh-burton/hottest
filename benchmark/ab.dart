@@ -7,7 +7,7 @@
 // --a and --b are hottest flags, comma separated. Like run.dart, each
 // fixture runs on the Flutter version it pins, both get one discarded run
 // first, and a sample counts only with exit code 0 and the same passed and
-// skipped counts as the first run of A.
+// skipped counts as the first run of A, flaky tests counting as passed.
 import 'dart:convert';
 import 'dart:io';
 
@@ -96,8 +96,10 @@ Future<void> main(List<String> arguments) async {
     for (var round = 0; round < runs; round++) {
       for (final variant in round.isEven ? ['A', 'B'] : ['B', 'A']) {
         final sample = await run(variant);
+        // A flaky test passed in a fresh worker, it counts as passed.
+        int passing(Map<String, Object?> run) => (run['passed']! as int) + (run['flaky']! as int);
         sample['valid'] =
-            sample['exit'] == 0 && sample['passed'] == reference['passed'] && sample['skipped'] == reference['skipped'];
+            sample['exit'] == 0 && passing(sample) == passing(reference) && sample['skipped'] == reference['skipped'];
         samples[variant]!.add(sample);
       }
     }
