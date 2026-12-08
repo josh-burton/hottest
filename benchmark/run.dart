@@ -680,8 +680,13 @@ Map<String, List<String>>? _outcomes(String root, String report) {
   if (!file.existsSync()) {
     return null;
   }
-  // A fixture at the root of its checkout has the path `.`.
-  final prefix = Uri.file('$root/').normalizePath().toFilePath();
+  // A fixture at the root of its checkout has the path `.`. flutter test
+  // reports the real path of a fixture behind a symlink, like the fixtures of
+  // a worktree, hottest the given one.
+  final prefixes = {
+    Uri.file('$root/').normalizePath().toFilePath(),
+    Uri.file('${Directory(root).resolveSymbolicLinksSync()}/').normalizePath().toFilePath(),
+  };
   final suites = <int, String>{};
   final tests = <int, String>{};
   final outcomes = <String, List<String>>{};
@@ -699,8 +704,11 @@ Map<String, List<String>>? _outcomes(String root, String report) {
       case 'suite':
         final suite = event['suite'] as Map<String, dynamic>;
         var path = suite['path'] as String? ?? '';
-        if (path.startsWith(prefix)) {
-          path = path.substring(prefix.length);
+        for (final prefix in prefixes) {
+          if (path.startsWith(prefix)) {
+            path = path.substring(prefix.length);
+            break;
+          }
         }
         suites[suite['id'] as int] = path.startsWith('test/') ? path.substring(5) : path;
       case 'testStart':
