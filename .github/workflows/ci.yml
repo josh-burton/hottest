@@ -55,6 +55,28 @@ jobs:
           # Compiled, the second run starts from the cached kernel.
           dart ../hottest/bin/hottest.dart
 
+      - name: Run each file of a Flutter app in an engine of its own
+        working-directory: app
+        run: |
+          # Two files that each expect a static at its start value, in one
+          # worker: only a fresh engine per file passes both without a retry.
+          echo 'int count = 0;' > lib/counter.dart
+          for name in a b; do
+            cat > "test/${name}_static_test.dart" <<'EOF'
+          import 'package:app/counter.dart';
+          import 'package:flutter_test/flutter_test.dart';
+
+          void main() {
+            test('starts with the statics of a fresh process', () {
+              expect(count, 0);
+              count++;
+            });
+          }
+          EOF
+          done
+          dart ../hottest/bin/hottest.dart --engine-per-file --workers=1 | tee hottest.log
+          ! grep -q flaky hottest.log
+
       - name: Run a Dart package's tests
         run: |
           dart create --no-pub --template=package package

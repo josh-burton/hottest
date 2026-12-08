@@ -3709,8 +3709,11 @@ class _WorkerPool {
         if (byFile.containsKey(file)) file,
     };
     final ranWithoutTearDown = <String>{};
+    // With --engine-per-file every file starts with the statics and the
+    // binding of a fresh process anyway, only a file the worker could not
+    // declare needs a worker of its own.
     final ownWorkerFiles = {
-      for (final file in {..._history.ownWorker, ...ownWorker})
+      for (final file in {if (!_options.enginePerFile) ..._history.ownWorker, ...ownWorker})
         if (byFile.containsKey(file)) file,
     };
     // The fresh worker each slot runs an own worker file in, see

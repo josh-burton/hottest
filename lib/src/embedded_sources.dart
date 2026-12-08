@@ -473,6 +473,16 @@ Future<void> _runWorker(
   }
   // The worker's own isolate passes each file's tests on to its engine.
   final relaying = engineFile == null && _enginePerFile && registerPort != null;
+  if (relaying) {
+    // An older flutter_tester has no Spawn, and the worker would hang.
+    if (!DynamicLibrary.process().providesSymbol('Spawn')) {
+      stderr.writeln(
+        "--engine-per-file: this Flutter's flutter_tester can't spawn engines, "
+        'a Flutter with flutter test --experimental-faster-testing can',
+      );
+      exit(1);
+    }
+  }
   _FileEngine? engine;
   Future<void> closeEngine() async {
     final current = engine;
