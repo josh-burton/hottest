@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A test file that replaces `goldenFileComparator` in its own `setUp` gets that comparator in its tests, as with `flutter test`.
+  hottest restored the file's comparator after the file's `setUp`, so the file's one was never used ([#10](https://github.com/passsy/hottest/issues/10)).
 - Says what it does until the first test runs: building, compiling, bundling assets, starting workers, analyzing the test files.
   A terminal shows it on one line that updates in place. A log gets a line for each step that takes longer than 2 seconds.
 

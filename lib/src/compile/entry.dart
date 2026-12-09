@@ -77,18 +77,20 @@ Future<File> writeEntry(List<String> testFiles, {required Sdk sdk}) async {
     }
     buffer.writeln('    await ($execute)(() async {');
     if (flutter) {
+      // Before the file's own setUp, which may replace the comparator for
+      // each test, as setUp callbacks run in the order they are declared.
       buffer
         ..writeln('      var comparator = goldenFileComparator;')
-        ..writeln('      setUpAll(() => goldenFileComparator = comparator);');
+        ..writeln('      setUpAll(() => goldenFileComparator = comparator);')
+        ..writeln('      setUp(() => goldenFileComparator = comparator);');
     }
     // A main may be async and declare tests after an await.
     buffer.writeln('      await Future.sync(() => t$i.main());');
     if (flutter) {
       // The file's setUpAll may replace the comparator, its tests get that
-      // one even when other files' tests ran in between.
-      buffer
-        ..writeln('      setUpAll(() => comparator = goldenFileComparator);')
-        ..writeln('      setUp(() => goldenFileComparator = comparator);');
+      // one even when other files' tests ran in between. Every setUpAll
+      // runs before the setUp above restores it.
+      buffer.writeln('      setUpAll(() => comparator = goldenFileComparator);');
     }
     final testOn = testOnOf(file);
     final annotations = fileAnnotationArguments(File(file).readAsStringSync());
