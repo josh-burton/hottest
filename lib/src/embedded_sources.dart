@@ -163,6 +163,10 @@ SendPort? Function(String name)? lookupPort;
 /// starts with the statics and the binding of a fresh process.
 final bool _enginePerFile = Platform.environment['HOTTEST_ENGINE_PER_FILE'] == 'true';
 
+/// Experiment, `--engine-per-test`: an engine for every test instead of
+/// every file, which runs the file's main and setUpAll before each test.
+final bool _enginePerTest = Platform.environment['HOTTEST_ENGINE_PER_TEST'] == 'true';
+
 /// The route of the engine that runs the tests of a file, followed by the
 /// file.
 const _fileEnginePrefix = 'hottest-file:';
@@ -224,8 +228,12 @@ class _FileEngine {
     return payload.cast<String, Object?>();
   }
 
+  /// The tests this engine ran.
+  int ran = 0;
+
   /// Runs the test at [position] of [file] and returns its RESULT.
   Future<Map<String, Object?>> run(int index, int position) {
+    ran++;
     _commands.send('RUN $index $position $file');
     return _next('RESULT');
   }
@@ -484,6 +492,8 @@ Future<void> _runWorker(
     }
   }
   _FileEngine? engine;
+  // Files with a test that failed alone and in order, see the relay below.
+  final brokenFiles = <String>{};
   Future<void> closeEngine() async {
     final current = engine;
     engine = null;
@@ -671,12 +681,52 @@ Future<void> _runWorker(
         engine = await _FileEngine.spawn(file);
       }
       // The engine's binding is its own, the worker's stays as it reported.
-      send(
-        'RESULT',
-        {...await engine!.run(index, position)}
-          ..remove('binding')
-          ..remove('bindingWhileDeclaring'),
-      );
+      final result = {...await engine!.run(index, position)}
+        ..remove('binding')
+        ..remove('bindingWhileDeclaring');
+      final failed = (result['errors']! as List).isNotEmpty && result['skipped'] != true;
+      // A test that failed after others of its file runs again alone in a
+      // fresh engine, then with the tests before it in order, which tells a
+      // broken test from a flaky one and from one that depends on what the
+      // earlier tests left behind.
+      if (failed) {
+        // As the first test of its engine, also with --engine-per-test, it
+        // ran alone already.
+        if (engine!.ran == 1) {
+          result['failedAlone'] = true;
+        } else if (!brokenFiles.contains(file)) {
+          // A setUpAll may hold a resource, like a server on a fixed port, so
+          // each engine of the file closes, with its tearDownAll, before the
+          // next one starts.
+          await closeEngine();
+          final alone = await _FileEngine.spawn(file);
+          final failedAlone = ((await alone.run(index, position))['errors']! as List).isNotEmpty;
+          await alone.close();
+          // As flutter test runs it: the file's tests before it, in order. The
+          // file goes on in this engine, as it would in flutter test.
+          final inOrder = await _FileEngine.spawn(file);
+          var passedInOrder = false;
+          for (var before = 0; before <= position; before++) {
+            final run = await inOrder.run(index, before);
+            if (before == position) {
+              passedInOrder = (run['errors']! as List).isEmpty;
+            }
+          }
+          engine = inOrder;
+          result['failedAlone'] = failedAlone;
+          result[passedInOrder ? 'passedInOrder' : 'failedInOrder'] = true;
+          // It fails also alone and as flutter test runs it.
+          final isBroken = failedAlone && !passedInOrder;
+          if (isBroken) {
+            // The next failures of the file need no check.
+            brokenFiles.add(file);
+          }
+        }
+      }
+      send('RESULT', result);
+      if (_enginePerTest) {
+        await closeEngine();
+      }
       continue;
     }
     var bindingWhileDeclaring = false;

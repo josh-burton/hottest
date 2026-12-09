@@ -182,6 +182,7 @@ Run
   --fresh-worker-per-test       A fresh worker per test.
   --engine-per-file             Experiment: each file in a lightweight engine
                                 of its own inside a warm worker.
+  --engine-per-test             Experiment: each test in an engine of its own.
   --allow-network               Let tests reach the network, which they can't
                                 by default. Widget tests keep Flutter's mock.
   --check-static-state          Report static state that tests leave behind.
@@ -399,6 +400,7 @@ const _switches = {
   'isolate-files',
   'fresh-worker-per-test',
   'engine-per-file',
+  'engine-per-test',
   'allow-network',
   'check-static-state',
   'force-compile',
@@ -653,7 +655,9 @@ Future<int> _runOnce(_Options options) async {
       stdout.writeln('  $reason');
     }
   }
-  if (flaky > 0 && !options.isolateFiles) {
+  // With an engine per file, every file starts clean already.
+  final isolatesFiles = options.isolateFiles || options.enginePerFile;
+  if (flaky > 0 && !isolatesFiles) {
     stdout.writeln(
       '\n--isolate-files runs every file in a worker of its own, like flutter test. '
       '--check-static-state looks for static state that tests change.',
@@ -1260,6 +1264,11 @@ void _reportOrdered(String file, String test, String? reliesOn, {required bool i
 /// What happened to a flaky test, only what the run saw: the test it ran
 /// after, and that it passed alone.
 String _flakyStatement(List<String> names, _Result result) {
+  if (result.passedInOrder) {
+    final alone = result.failedAlone ? 'failed alone' : 'passed alone';
+    return 'It failed, then $alone and passed after the earlier tests of its file, each in a fresh engine.\n'
+        'It is flaky.';
+  }
   final after = result.after;
   if (after == null) {
     return 'It failed as the first test of a shared worker, and passed alone in a fresh worker.\n'
@@ -1279,6 +1288,10 @@ String _flakyStatement(List<String> names, _Result result) {
 void _report(List<String> names, Map<int, _Result> results) {
   for (final MapEntry(key: index, value: result) in results.entries) {
     final header = switch (result.outcome) {
+      TestOutcome.failed when result.failsAfterEarlierTests =>
+        '✗ ${_testLabel(names[index])}\n'
+            '  It fails after the earlier tests of its file, also in flutter test, and passes alone in a fresh engine.\n'
+            '  It depends on state an earlier test of its file left behind.',
       TestOutcome.failed => '✗ ${_testLabel(names[index])}',
       TestOutcome.flaky =>
         '⚠ flaky: ${_testLabel(names[index])}\n'
@@ -1309,6 +1322,7 @@ class _Options {
     required this.paths,
     required this.freshWorkerPerTest,
     required this.enginePerFile,
+    required this.enginePerTest,
     required this.checkStaticState,
     required this.verbose,
     required this.totalShards,
@@ -1369,7 +1383,8 @@ class _Options {
       forceCompile: args.flag('force-compile'),
       watch: watch,
       freshWorkerPerTest: args.flag('fresh-worker-per-test'),
-      enginePerFile: args.flag('engine-per-file'),
+      enginePerFile: args.flag('engine-per-file') || args.flag('engine-per-test'),
+      enginePerTest: args.flag('engine-per-test'),
       allowNetwork: args.flag('allow-network'),
       checkStaticState: args.flag('check-static-state'),
       verbose: args.flag('verbose'),
@@ -1438,6 +1453,9 @@ class _Options {
   /// Experiment: each file's tests in a lightweight Flutter engine of its
   /// own, which the worker spawns, see worker.dart.
   final bool enginePerFile;
+
+  /// Experiment: an engine for every test, see worker.dart.
+  final bool enginePerTest;
 
   final bool checkStaticState;
 
@@ -2683,6 +2701,9 @@ class _Result {
     this.setUpAllMs = 0,
     this.tearsDown = false,
     this.reliesOnEarlierTests = false,
+    this.failedAlone = false,
+    this.passedInOrder = false,
+    this.failedInOrder = false,
     this.cpuMs,
     this.processCpuMs,
     this.worker,
@@ -2727,7 +2748,25 @@ class _Result {
   /// them, which `dart test` and `flutter test` always run first.
   final bool reliesOnEarlierTests;
 
+  /// With --engine-per-file, after it failed, the worker ran it again in
+  /// fresh engines: alone, where it failed too, so a replay alone in a fresh
+  /// worker would tell nothing new.
+  final bool failedAlone;
+
+  /// And after its file's earlier tests in order, as flutter test runs it,
+  /// where it passed, so it is flaky, or failed again.
+  final bool passedInOrder;
+  final bool failedInOrder;
+
+  /// It fails after its file's earlier tests, as in flutter test, and
+  /// passes without them: it depends on what they left behind.
+  bool get failsAfterEarlierTests => failedInOrder && !failedAlone;
+
   bool get passed => errors.isEmpty;
+
+  /// A failure the run has not yet told from a flaky test, which a fresh
+  /// worker replays.
+  bool get needsReplay => !passed && !isolationDependent && !failedInOrder;
 
   TestOutcome get outcome {
     if (skipped) {
@@ -4048,9 +4087,28 @@ class _WorkerPool {
     // Workers share an isolate across files, and idle workers take tests
     // from the end of long files. A test that only passes in a fresh worker
     // depends on state another file left behind, or on the order of its file.
+    // With --engine-per-file the worker ran a failed test again in fresh
+    // engines already. One that passed after its file's earlier tests there
+    // is flaky, and needs no replay.
+    for (final entry in [...results.entries]) {
+      final result = entry.value;
+      if (result.passedInOrder) {
+        results[entry.key] = _Result(
+          result.ms,
+          result.errors,
+          result.output,
+          isolationDependent: true,
+          failedAlone: result.failedAlone,
+          passedInOrder: true,
+          worker: result.worker,
+          at: result.at,
+          seq: result.seq,
+        );
+      }
+    }
     final failed = [
       for (final e in results.entries)
-        if (!e.value.passed) e.key,
+        if (e.value.needsReplay) e.key,
     ];
     final failedByFile = <String, Set<int>>{};
     for (final index in failed) {
@@ -4126,8 +4184,15 @@ class _WorkerPool {
           () async {
             // Most tests that fail after other files pass on their own, which
             // is quick to check, also in long files.
-            final ordered = failedInFile.toList()..sort();
-            final stillFailing = await replay(file, ordered, failedInFile, 'replay alone in a fresh worker');
+            // Those that failed alone in an engine already need no such check.
+            final ordered = [
+              for (final i in failedInFile)
+                if (!results[i]!.failedAlone) i,
+            ]..sort();
+            var stillFailing = {...failedInFile};
+            if (ordered.isNotEmpty) {
+              stillFailing = await replay(file, ordered, failedInFile, 'replay alone in a fresh worker');
+            }
             if (stillFailing.isEmpty || hung.contains(file)) {
               return;
             }
@@ -4444,6 +4509,7 @@ class _Worker {
         if (!locate) 'HOTTEST_LOCATE': 'false',
         if (defaultBinding) 'HOTTEST_DEFAULT_BINDING': 'true',
         if (options.enginePerFile) 'HOTTEST_ENGINE_PER_FILE': 'true',
+        if (options.enginePerTest) 'HOTTEST_ENGINE_PER_TEST': 'true',
         if (options.tags.isNotEmpty) 'HOTTEST_TAGS': jsonEncode(options.tags),
         if (options.excludeTags.isNotEmpty) 'HOTTEST_EXCLUDE_TAGS': jsonEncode(options.excludeTags),
       },
@@ -4563,6 +4629,9 @@ class _Worker {
             (map['errors'] as List).cast<String>(),
             map['output'] as String?,
             skipped: map['skipped'] == true,
+            failedAlone: map['failedAlone'] == true,
+            passedInOrder: map['passedInOrder'] == true,
+            failedInOrder: map['failedInOrder'] == true,
             setUpAllMs: map['setUpAllMs'] as int? ?? 0,
             tearsDown: map['tearsDown'] == true,
             cpuMs: map['cpuMs'] as int?,
