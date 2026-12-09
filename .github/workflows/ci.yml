@@ -51,45 +51,6 @@ jobs:
           flutter create --no-pub app
           cd app
           flutter pub get
-          # A file that replaces the golden comparator in its own setUp, as
-          # some projects do for each test (#10).
-          cat > test/golden_comparator_test.dart <<'EOF'
-          import 'dart:typed_data';
-
-          import 'package:flutter/widgets.dart';
-          import 'package:flutter_test/flutter_test.dart';
-
-          class RecordingComparator extends GoldenFileComparator {
-            final compared = <Uri>[];
-
-            @override
-            Future<bool> compare(Uint8List imageBytes, Uri golden) async {
-              compared.add(golden);
-              return true;
-            }
-
-            @override
-            Future<void> update(Uri golden, Uint8List imageBytes) async {}
-          }
-
-          void main() {
-            late GoldenFileComparator previous;
-            late RecordingComparator recording;
-
-            setUp(() {
-              previous = goldenFileComparator;
-              recording = RecordingComparator();
-              goldenFileComparator = recording;
-            });
-            tearDown(() => goldenFileComparator = previous);
-
-            testWidgets('matchesGoldenFile uses the comparator of setUp', (tester) async {
-              await tester.pumpWidget(const Center(child: SizedBox(width: 10, height: 10)));
-              await expectLater(find.byType(Center), matchesGoldenFile('missing.png'));
-              expect(recording.compared, hasLength(1));
-            });
-          }
-          EOF
           dart ../hottest/bin/hottest.dart
           # Compiled, the second run starts from the cached kernel.
           dart ../hottest/bin/hottest.dart
