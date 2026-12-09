@@ -1264,10 +1264,9 @@ void _reportOrdered(String file, String test, String? reliesOn, {required bool i
 /// What happened to a flaky test, only what the run saw: the test it ran
 /// after, and that it passed alone.
 String _flakyStatement(List<String> names, _Result result) {
-  if (result.passedInOrder) {
-    final alone = result.failedAlone ? 'failed alone' : 'passed alone';
-    return 'It failed, then $alone and passed after the earlier tests of its file, each in a fresh engine.\n'
-        'It is flaky.';
+  if (result.passedAlone) {
+    return 'It failed after the earlier tests of its file, and passed alone in a fresh engine.\n'
+        'It may depend on state an earlier test of its file left behind, or be flaky itself.';
   }
   final after = result.after;
   if (after == null) {
@@ -1288,10 +1287,6 @@ String _flakyStatement(List<String> names, _Result result) {
 void _report(List<String> names, Map<int, _Result> results) {
   for (final MapEntry(key: index, value: result) in results.entries) {
     final header = switch (result.outcome) {
-      TestOutcome.failed when result.failsAfterEarlierTests =>
-        '✗ ${_testLabel(names[index])}\n'
-            '  It fails after the earlier tests of its file, also in flutter test, and passes alone in a fresh engine.\n'
-            '  It depends on state an earlier test of its file left behind.',
       TestOutcome.failed => '✗ ${_testLabel(names[index])}',
       TestOutcome.flaky =>
         '⚠ flaky: ${_testLabel(names[index])}\n'
@@ -2702,8 +2697,8 @@ class _Result {
     this.tearsDown = false,
     this.reliesOnEarlierTests = false,
     this.failedAlone = false,
-    this.passedInOrder = false,
-    this.failedInOrder = false,
+    this.passedAlone = false,
+    this.ranInOrder = false,
     this.cpuMs,
     this.processCpuMs,
     this.worker,
@@ -2748,25 +2743,27 @@ class _Result {
   /// them, which `dart test` and `flutter test` always run first.
   final bool reliesOnEarlierTests;
 
-  /// With --engine-per-file, after it failed, the worker ran it again in
-  /// fresh engines: alone, where it failed too, so a replay alone in a fresh
-  /// worker would tell nothing new.
+  /// With --engine-per-file: it failed alone in an engine, as the first
+  /// test of its engine or when the worker ran it again after all tests,
+  /// so a replay alone in a fresh worker would tell nothing new.
   final bool failedAlone;
 
-  /// And after its file's earlier tests in order, as flutter test runs it,
-  /// where it passed, so it is flaky, or failed again.
-  final bool passedInOrder;
-  final bool failedInOrder;
+  /// With --engine-per-file: it failed after earlier tests of its file and
+  /// passed when the worker ran it again alone in a fresh engine.
+  final bool passedAlone;
 
-  /// It fails after its file's earlier tests, as in flutter test, and
-  /// passes without them: it depends on what they left behind.
-  bool get failsAfterEarlierTests => failedInOrder && !failedAlone;
+  /// With --engine-per-file: its engine ran its file's tests from the first
+  /// one in order, as flutter test does.
+  final bool ranInOrder;
+
+  /// Failed alone and as flutter test runs it, no replay tells more.
+  bool get isConfirmedFailure => failedAlone && ranInOrder;
 
   bool get passed => errors.isEmpty;
 
   /// A failure the run has not yet told from a flaky test, which a fresh
   /// worker replays.
-  bool get needsReplay => !passed && !isolationDependent && !failedInOrder;
+  bool get needsReplay => !passed && !isolationDependent && !isConfirmedFailure;
 
   TestOutcome get outcome {
     if (skipped) {
@@ -3879,6 +3876,8 @@ class _WorkerPool {
     // of its own in the next run, or one with the default binding when it
     // installed one while it declared.
     Future<bool> leaveForBinding(int slot, _Worker worker, String file) async {
+      // Its failed tests are of this pool, wherever it goes.
+      await _collectChecks(worker);
       if (worker.bindingWhileDeclaring) {
         _history.markDeclaresBinding(file);
       } else {
@@ -4087,25 +4086,31 @@ class _WorkerPool {
     // Workers share an isolate across files, and idle workers take tests
     // from the end of long files. A test that only passes in a fresh worker
     // depends on state another file left behind, or on the order of its file.
-    // With --engine-per-file the worker ran a failed test again in fresh
-    // engines already. One that passed after its file's earlier tests there
-    // is flaky, and needs no replay.
-    for (final entry in [...results.entries]) {
-      final result = entry.value;
-      if (result.passedInOrder) {
-        results[entry.key] = _Result(
-          result.ms,
-          result.errors,
-          result.output,
-          isolationDependent: true,
-          failedAlone: result.failedAlone,
-          passedInOrder: true,
-          worker: result.worker,
-          at: result.at,
-          seq: result.seq,
-        );
+    // With --engine-per-file each worker runs the tests that failed after
+    // others of their file once more, alone in a fresh engine. One that
+    // passes there is flaky, and needs no replay.
+    // The workers that are still there, as under --watch.
+    await Future.wait([for (final worker in _workers) _collectChecks(worker)]);
+    for (final MapEntry(key: index, value: failedAlone) in _checkedAlone.entries) {
+      final result = results[index];
+      if (result == null) {
+        continue;
       }
+      results[index] = _Result(
+        result.ms,
+        result.errors,
+        result.output,
+        isolationDependent: !failedAlone,
+        failedAlone: failedAlone,
+        passedAlone: !failedAlone,
+        ranInOrder: result.ranInOrder,
+        worker: result.worker,
+        at: result.at,
+        seq: result.seq,
+      );
     }
+    // Under --watch the next run checks its own failures.
+    _checkedAlone.clear();
     final failed = [
       for (final e in results.entries)
         if (e.value.needsReplay) e.key,
@@ -4328,11 +4333,27 @@ class _WorkerPool {
   final List<vm.SourceReport> _finishedCoverage = [];
 
   /// Exits [worker] after its coverage was collected.
+  /// With --engine-per-file: by test index, whether a test that failed
+  /// after others of its file failed again alone in a fresh engine, from
+  /// workers of this pool before they exit or leave it.
+  final Map<int, bool> _checkedAlone = {};
+
+  /// Runs [worker]'s checks of the tests that failed after others of their
+  /// file, see [_Worker.check], while the tests are this pool's.
+  Future<void> _collectChecks(_Worker worker) async {
+    if (!_options.enginePerFile || !worker.isIdle) {
+      return;
+    }
+    await worker.check();
+    _checkedAlone.addAll(worker.checkedAlone);
+  }
+
   Future<void> _retire(_Worker worker) async {
     if (!worker.isIdle) {
       worker.kill();
       return;
     }
+    await _collectChecks(worker);
     if (_options.coveragePath != null) {
       _finishedCoverage.add(await worker.coverage(_packageName()));
     }
@@ -4433,6 +4454,9 @@ class _Worker {
     _process.stderr.transform(utf8.decoder).listen(_log.write);
     _process.exitCode.then((code) {
       _exited = true;
+      // The tests it checked so far count, the others replay.
+      _checked?.complete();
+      _checked = null;
       if (!_ready.isCompleted) {
         _ready.completeError(StateError('worker $id exited with $code before ready:\n$_log'));
       }
@@ -4525,6 +4549,25 @@ class _Worker {
   /// Results of the tests sent to the worker, in the order it runs them.
   final Queue<Completer<_Result>> _pending = Queue();
   final _bye = Completer<void>();
+
+  /// With --engine-per-file: by test index, whether a test that failed
+  /// after others of its file failed again alone in a fresh engine.
+  final Map<int, bool> checkedAlone = {};
+  Completer<void>? _checked;
+
+  /// Asks the worker to run the tests that failed after others of their
+  /// file once more, alone in a fresh engine each, see [checkedAlone].
+  Future<void> check() {
+    if (_exited) {
+      return Future.value();
+    }
+    // Under --watch a worker checks after every run.
+    checkedAlone.clear();
+    final checked = _checked = Completer<void>();
+    _process.stdin.writeln('CHECK');
+    return checked.future;
+  }
+
   final _log = StringBuffer();
   final _vmServiceUri = Completer<Uri>();
   vm.VmService? _service;
@@ -4630,8 +4673,7 @@ class _Worker {
             map['output'] as String?,
             skipped: map['skipped'] == true,
             failedAlone: map['failedAlone'] == true,
-            passedInOrder: map['passedInOrder'] == true,
-            failedInOrder: map['failedInOrder'] == true,
+            ranInOrder: map['ranInOrder'] == true,
             setUpAllMs: map['setUpAllMs'] as int? ?? 0,
             tearsDown: map['tearsDown'] == true,
             cpuMs: map['cpuMs'] as int?,
@@ -4641,6 +4683,12 @@ class _Worker {
             seq: _resultSeq++,
           ),
         );
+      case 'CHECKED':
+        final map = payload as Map;
+        checkedAlone[map['index'] as int] = map['failedAlone'] == true;
+      case 'CHECKED_ALL':
+        _checked?.complete();
+        _checked = null;
       case 'BYE':
         if (!_bye.isCompleted) {
           _bye.complete();
